@@ -11,10 +11,16 @@ using a Redis counter, and only then forwards the request to the protected backe
 - A **gateway** (port 9090) rejects requests with a missing, invalid, expired or revoked key (**401**).
 - A **fixed-window rate limiter** backed by Redis returns **429 Too Many Requests** when a client goes over its plan limit.
 - Responses include `X-RateLimit-Limit`, `X-RateLimit-Remaining` and `Retry-After` headers.
+- Includes **THROTTLEX**, a React + TypeScript developer dashboard (`frontend/`, port 5173) for managing clients, plans, API keys, live service status, and testing real rate limits via the **API Playground**.
 
 ## Architecture
 
 ```
+THROTTLEX Dashboard :5173  (React + TypeScript + Vite)
+   - /backend/**  -> proxied to http://localhost:8080 (no CORS issues)
+   - /gateway/**  -> proxied to http://localhost:9090 (API Playground)
+        |
+        v
 Client (X-API-Key header)
         |
         v
@@ -41,7 +47,8 @@ Redis :6379  -> short-lived rate-limit counters (auto-expire after 60 seconds)
 | Gateway | Spring Cloud Gateway (WebFlux), Spring Data Reactive Redis |
 | Database | PostgreSQL 17 |
 | Rate-limit state | Redis 7 (run with Docker) |
-| Testing | Postman |
+| Frontend | React, TypeScript, Vite, Tailwind CSS, Recharts, Axios, Lucide React, React Router |
+| Testing | THROTTLEX API Playground & Postman |
 
 ## Project structure
 
@@ -57,6 +64,16 @@ ratelimiter-backend/      Spring Boot app, port 8080
 gateway-service/          Spring Cloud Gateway app, port 9090
   filter/                 ApiKeyAuthFilter, RateLimitFilter
   model/                  KeyInfo (what the backend returns for a valid key)
+
+frontend/                 THROTTLEX Dashboard (React + TypeScript + Vite), port 5173
+  src/pages/              Overview, Clients, Subscription Plans, API Keys, API Playground, Settings
+  src/services/api.ts     Separate Axios clients for backend (:8080) and gateway (:9090)
+  src/components/         AppLayout, reusable UI & shared components
+  src/context/            ThemeContext (dark/light) & DemoStateContext (live session telemetry)
+  vite.config.ts          Dev proxy (/backend -> :8080, /gateway -> :9090)
+
+start.bat                 One-click launcher for Docker stack + frontend + browser
+stop.bat                  Stops Docker Compose containers
 ```
 
 ## Database design
@@ -71,7 +88,20 @@ Tables are created automatically by Hibernate (`spring.jpa.hibernate.ddl-auto=up
 
 ## Running it locally
 
-**Prerequisites:** Java 17+ (tested on 25), PostgreSQL, Docker Desktop, Postman, Eclipse (or any IDE).
+### Option 1: One-click full stack (Docker Compose + Frontend)
+
+**Prerequisites:** Docker Desktop, Node.js 18+.
+
+1. Start Docker Desktop.
+2. Double-click **`start.bat`** (or run `.\start.bat` from PowerShell).
+   - Starts PostgreSQL (`5433`), Redis, backend (`:8080`), and gateway (`:9090`) via `docker compose up -d --build`.
+   - Installs `frontend/node_modules` automatically if missing.
+   - Starts the THROTTLEX dashboard (`http://localhost:5173`) and opens it in your browser.
+3. To stop the Docker services, run **`stop.bat`** (or `docker compose down`). Close the `THROTTLEX Frontend` terminal window to stop the UI.
+
+### Option 2: Manual / Local Java setup
+
+**Prerequisites:** Java 17+ (tested on 25), PostgreSQL, Docker Desktop (or Redis/Memurai), Node.js 18+.
 
 1. **Create the database** in pgAdmin or psql:
    ```sql
@@ -103,7 +133,34 @@ Tables are created automatically by Hibernate (`spring.jpa.hibernate.ddl-auto=up
    spring.data.redis.host=localhost
    spring.data.redis.port=6379
    ```
-5. **Run the backend first**, then the gateway (main class of each project).
+5. **Run the backend first**, then the gateway (main class of each project or `.\mvnw.cmd spring-boot:run`).
+6. **Run the frontend dashboard:**
+   ```bash
+   cd frontend
+   npm install
+   npm run dev
+   ```
+   Open `http://localhost:5173`.
+
+## THROTTLEX Dashboard & Live Demo Flow
+
+| Page | Purpose |
+| --- | --- |
+| **Overview** | Live connectivity probes (`:8080`, `:9090`, inferred Redis status), live client/key/plan counts, **live Recharts traffic chart** (200 / 401 / 429 in 10s buckets from session Playground requests) and **plan distribution chart** from `/admin/plans` & `/admin/clients`. |
+| **Clients** | List/search clients, register new clients, inspect details, assign plans, and view/generate associated keys. |
+| **Subscription Plans** | View/create plans (`requestsPerMinute` enforced by Redis; `dailyQuota` stored in PostgreSQL) and assign them to clients. |
+| **API Keys** | Generate keys with configurable expiry, copy one-time secrets, rotate keys, and revoke keys. |
+| **API Playground** | Send live `GET`/`POST`/`PUT`/`DELETE` requests through `:9090`, auto-fill the latest generated key, trigger **Send 5× Burst**, and inspect `X-RateLimit-Limit`, `X-RateLimit-Remaining`, `Retry-After`, status codes (`200`/`401`/`429`), headers, body, and duration. |
+| **Settings** | Backend/gateway connection info, connectivity check, and Dark/Light theme toggle. |
+
+**Quick Demo Sequence:**
+1. Open `http://localhost:5173` → **Overview** confirms backend & gateway are **UP**.
+2. Create a plan (e.g. `DemoVerify`, `3 req/min`) in **Subscription Plans**.
+3. Register a client in **Clients** and assign the plan.
+4. Generate an API key and click **Open in API Playground**.
+5. Send with a blank key → **401 `Missing API key`**.
+6. Use the generated key and click **Send Request** / **Send 5× Burst** → watch `X-RateLimit-Remaining` count down to `0` and trigger **429 `Rate limit exceeded`** with `Retry-After`.
+7. Return to **Overview** to see the live traffic chart and recent API activity update immediately.
 
 ## API endpoints
 
@@ -167,7 +224,9 @@ Tables are created automatically by Hibernate (`spring.jpa.hibernate.ddl-auto=up
 - **Admin and internal endpoints are not authenticated yet.** `/admin/**` and `/internal/**` must be protected (Spring Security or network rules) before any real deployment.
 - Only the **fixed-window** algorithm is implemented. It can allow a burst of up to twice the limit around a window boundary. Sliding window and token bucket would fix this.
 - `daily_quota` is stored in the plan but **not enforced yet**.
-- Requests are **not recorded** for analytics, and there is no dashboard yet.
+- Historical requests are **not persisted** in the backend yet; the Overview traffic chart plots live session requests captured from the API Playground (no fake/demo data).
+- There is no Redis-specific health endpoint yet; the Overview panel infers Redis is active once the gateway returns `X-RateLimit-*` headers.
+- CORS is not configured on the Spring Boot services; local development uses the Vite dev proxy (`/backend` → `:8080`, `/gateway` → `:9090`).
 - If **Redis is down**, the gateway currently returns an error instead of deliberately allowing or blocking traffic (a fail-open vs fail-closed decision).
 - `INCR` and `EXPIRE` are separate commands. A Lua script would make them one atomic step.
 - The gateway calls the backend to validate a key on every request. A short-lived cache would reduce that load.
